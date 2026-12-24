@@ -161,7 +161,7 @@ rather than in the runtime. The job is created **paused** — installing is not 
 >
 > The same installer declares `tax-calendar` (weekdays 14:15 PT, also paused), which
 > rebuilds `logs/tax-calendar/<date>.json` and speaks only when the set of wash-sale
-> windows changes. It reads the Stock Portfolio Observatory's `pnpm tax:calendar`; when
+> windows changes. It reads the Personal Finance Observatory's `pnpm tax:calendar`; when
 > that is unavailable (a refresh in progress, or an Observatory without the CLI) the
 > calendar is marked partial rather than failing.
 >
