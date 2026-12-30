@@ -16,6 +16,9 @@
 #   C — overview: full cross-account portfolio view -> logs/reviews/<date>.overview.md
 #   merge+digest: assemble overview into the review and write the Agentic digest. It commits nothing: logs/ is gitignored.
 #
+# A trader profile whose primary is Anthropic runs the same jobs on `claude -p`
+# instead (claude_args.py, claude_run.py); docs/decisions.md records its envelope.
+#
 # READ-ONLY BY DESIGN, twice over. Robinhood is reached only through
 # mcp-robinhood-proxy.py --read-only, which refuses every write; and codex is
 # given `enabled_tools` naming the seven reads the review needs, so no write tool
@@ -111,7 +114,7 @@ RECONCILE_FILE="$REPO/logs/reconcile/${TODAY}.md"
 # Best-effort: scripts/codex_result.py never fails the review over it. The row
 # carries provider + model and no cost; the control plane prices it.
 _log_trader_usage() { # $1=job $2=events.jsonl $3=model
-  "$PYTHON" "$HERE/codex_result.py" usage "$2" "$1" "$3" \
+  "$PYTHON" "$RESULT_PY" usage "$2" "$1" "$3" \
     "${TRADER_USAGE_LOG:-$HOME/.hermes/logs/trader-usage.jsonl}" 2>/dev/null || true
 }
 
@@ -153,10 +156,24 @@ if [ -z "$TRADER_MODEL" ]; then
   echo "ERROR: could not resolve the review model from the trader profile — aborting" >> "$RUNLOG"
   exit 1
 fi
+# The same profile names the provider, and the provider picks the CLI and its
+# result reader. Everything below calls "${CLI[@]}", "$ARGS_PY" and "$RESULT_PY".
+TRADER_PROVIDER="$("$PYTHON" "$HERE/trader_model.py" --provider 2>>"$RUNLOG")"
+case "$TRADER_PROVIDER" in
+  openai-codex)
+    ENGINE="$CODEX"; CLI=("$CODEX"); ARGS_PY="$HERE/codex_args.py"; RESULT_PY="$HERE/codex_result.py" ;;
+  anthropic-api|anthropic)
+    ENGINE="$(command -v claude || echo "$HOME/.local/bin/claude")"
+    CLI=("$PYTHON" "$HERE/claude_run.py" --provider "$TRADER_PROVIDER" --claude "$ENGINE" --)
+    ARGS_PY="$HERE/claude_args.py"; RESULT_PY="$HERE/claude_result.py" ;;
+  *)
+    echo "ERROR: could not resolve the review provider from the trader profile — aborting" >> "$RUNLOG"
+    exit 1 ;;
+esac
 # The digest formats files A/B/C wrote. It used to run a lighter model than the
 # analysis; the profile names one model, so it runs that unless told otherwise.
 : "${TRADER_DIGEST_MODEL:=$TRADER_MODEL}"
-echo "model: $TRADER_MODEL (digest: $TRADER_DIGEST_MODEL) via $CODEX" >> "$RUNLOG"
+echo "model: $TRADER_MODEL (digest: $TRADER_DIGEST_MODEL) from $TRADER_PROVIDER via $ENGINE" >> "$RUNLOG"
 
 # The MCP servers the three read jobs share: Robinhood through the read-only
 # proxy and the Google Drive sheet reader, declared to codex as -c overrides
@@ -204,21 +221,28 @@ HERMES_VENV_PYTHON="$HOME/.hermes/hermes-agent/venv/bin/python"
 # gateway runs the same script without the flag, because the interactive agent is
 # authorized to place orders (config/guardrails.md).
 #
+# claude -p reads only the working directory unless told otherwise; these are the
+# other directories the prompts name. codex's sandbox already reads them.
+READ_DIR_ARGS=()
+if [ "$RESULT_PY" = "$HERE/claude_result.py" ]; then
+  READ_DIR_ARGS=(--read-dir "$(dirname "$OBSERVATORY_SUMMARY")" --read-dir "$(dirname "$BRIEFING_JSON")"
+    --read-dir "$STOCK_DATA_DIR/trading-logs")
+fi
 # bash 3.2 on macOS has no mapfile, hence the read loops. If either list comes
 # back empty no codex call can be built, so the run stops.
 READ_ARGS=(); DIGEST_ARGS=()
 while IFS= read -r a; do READ_ARGS+=("$a"); done < <(
-  "$PYTHON" "$HERE/codex_args.py" read --model "$TRADER_MODEL" --repo "$REPO" \
+  "$PYTHON" "$ARGS_PY" read --model "$TRADER_MODEL" --repo "$REPO" ${READ_DIR_ARGS[@]+"${READ_DIR_ARGS[@]}"} \
     --rh-python "$PYTHON" --rh-proxy "$HERE/mcp-robinhood-proxy.py" \
     --sheets-python "$HERMES_VENV_PYTHON" --sheets-script "$SHEETS_MCP_SCRIPT" \
     --sa-key "$GCP_SA_KEY" --sheet-id "$HOLDINGS_SHEET_ID" 2>>"$RUNLOG")
 while IFS= read -r a; do DIGEST_ARGS+=("$a"); done < <(
-  "$PYTHON" "$HERE/codex_args.py" digest --model "$TRADER_DIGEST_MODEL" --repo "$REPO" 2>>"$RUNLOG")
+  "$PYTHON" "$ARGS_PY" digest --model "$TRADER_DIGEST_MODEL" --repo "$REPO" ${READ_DIR_ARGS[@]+"${READ_DIR_ARGS[@]}"} 2>>"$RUNLOG")
 # The preflight below asks the jobs' model through the digest's envelope (no MCP
 # server), so it costs one short turn and checks the model rather than the tools.
 PREFLIGHT_ARGS=()
 while IFS= read -r a; do PREFLIGHT_ARGS+=("$a"); done < <(
-  "$PYTHON" "$HERE/codex_args.py" digest --model "$TRADER_MODEL" --repo "$REPO" 2>>"$RUNLOG")
+  "$PYTHON" "$ARGS_PY" digest --model "$TRADER_MODEL" --repo "$REPO" ${READ_DIR_ARGS[@]+"${READ_DIR_ARGS[@]}"} 2>>"$RUNLOG")
 if [ "${#READ_ARGS[@]}" -eq 0 ] || [ "${#DIGEST_ARGS[@]}" -eq 0 ] || [ "${#PREFLIGHT_ARGS[@]}" -eq 0 ]; then
   echo "ERROR: could not build the codex arguments — aborting" >> "$RUNLOG"
   exit 1
@@ -348,7 +372,7 @@ ${CRITICAL_RO}"
 # a duplicate section. scripts/codex_result.py reads the stream.
 _is_retryable() { # $1=events.jsonl
   [ ! -s "$1" ] && return 0
-  "$PYTHON" "$HERE/codex_result.py" retryable "$1"
+  "$PYTHON" "$RESULT_PY" retryable "$1"
 }
 
 _run_with_retry() { # $1=prompt $2=events.jsonl $3=errfile $4=label $5=digest|read|preflight
@@ -356,11 +380,11 @@ _run_with_retry() { # $1=prompt $2=events.jsonl $3=errfile $4=label $5=digest|re
   while : ; do
     # stdin is closed on purpose: codex reads a piped stdin as more prompt.
     if [ "$5" = "digest" ]; then
-      "$CODEX" "${DIGEST_ARGS[@]}" "$1" < /dev/null > "$2" 2> "$3"
+      "${CLI[@]}" "${DIGEST_ARGS[@]}" "$1" < /dev/null > "$2" 2> "$3"
     elif [ "$5" = "preflight" ]; then
-      "$CODEX" "${PREFLIGHT_ARGS[@]}" "$1" < /dev/null > "$2" 2> "$3"
+      "${CLI[@]}" "${PREFLIGHT_ARGS[@]}" "$1" < /dev/null > "$2" 2> "$3"
     else
-      "$CODEX" "${READ_ARGS[@]}" "$1" < /dev/null > "$2" 2> "$3"
+      "${CLI[@]}" "${READ_ARGS[@]}" "$1" < /dev/null > "$2" 2> "$3"
     fi
     rc=$?
     [ "$rc" -eq 0 ] && return 0
@@ -392,11 +416,11 @@ _run_with_retry "Reply with exactly: OK" "$TMP_P_EVENTS" "$TMP_P_ERR" P prefligh
 RC_P=$?
 _log_trader_usage "trading-review" "$TMP_P_EVENTS" "$TRADER_MODEL"
 if [ "$RC_P" -ne 0 ]; then
-  reason="$("$PYTHON" "$HERE/codex_result.py" reason "$TMP_P_EVENTS" 2>/dev/null)"
-  CODEX_VERSION="$("$CODEX" --version 2>/dev/null | head -1)"
+  reason="$("$PYTHON" "$RESULT_PY" reason "$TMP_P_EVENTS" 2>/dev/null)"
+  ENGINE_VERSION="$("$ENGINE" --version 2>/dev/null | head -1)"
   { echo "----- preflight stderr -----"; cat "$TMP_P_ERR"; echo "----- preflight events -----"; cat "$TMP_P_EVENTS"; } >> "$RUNLOG" 2>/dev/null
-  echo "ERROR: preflight — ${CODEX_VERSION:-codex} cannot run $TRADER_MODEL: ${reason:-rc=$RC_P}" >> "$RUNLOG"
-  echo "preflight $RC_P ${CODEX_VERSION:-codex} cannot run model $TRADER_MODEL: ${reason:-no message}. Upgrade codex on this host, or set TRADER_MODEL to a model it serves." > "$STATUS_FILE"
+  echo "ERROR: preflight — $TRADER_PROVIDER ${ENGINE_VERSION:-CLI} cannot run $TRADER_MODEL: ${reason:-rc=$RC_P}" >> "$RUNLOG"
+  echo "preflight $RC_P $TRADER_PROVIDER ${ENGINE_VERSION:-CLI} cannot run model $TRADER_MODEL: ${reason:-no message}. Upgrade the CLI on this host, or set TRADER_MODEL to a model it serves." > "$STATUS_FILE"
   exit 1
 fi
 echo "----- preflight ok: $TRADER_MODEL answers $(date '+%H:%M:%S %Z') -----" >> "$RUNLOG"
@@ -529,7 +553,7 @@ for pair in "A:$RC_A:$TMP_A_EVENTS" "B:$RC_B:$TMP_B_EVENTS" "C:$RC_C:$TMP_C_EVEN
   if [ "$prc" -eq 0 ]; then
     echo "$lbl 0 ok" >> "$STATUS_FILE"
   else
-    reason="$("$PYTHON" "$HERE/codex_result.py" reason "$pjson" 2>/dev/null)"
+    reason="$("$PYTHON" "$RESULT_PY" reason "$pjson" 2>/dev/null)"
     echo "$lbl $prc ${reason:-failed without a message}" >> "$STATUS_FILE"
   fi
 done
