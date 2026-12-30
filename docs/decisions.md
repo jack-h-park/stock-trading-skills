@@ -610,3 +610,20 @@ this as a narrowly scoped exception to its English message rule.
 **Chosen against.** Translating the finished English message with a model: a second
 model pass per message, and a translation can change a number. Changing the
 fleet-wide rule: the other profiles' messages are not part of this decision.
+
+## 26. The review runs on either CLI, picked by the profile's provider
+*2026-12-29.* §19 tied the review to `codex exec`, so moving the trader profile to an Anthropic
+primary would have stopped it. `trader_model.py` now returns the provider too: `openai-codex` runs
+codex as before, `anthropic-api` and `anthropic` run `claude -p`. Any other provider still stops
+the run.
+
+**The claude envelope.** `--restricted`, `--strict-mcp-config`, `--permission-mode dontAsk`, the
+same read tools as codex, and one write rule for `logs/**` (`scripts/claude_args.py`). Probed on the
+ops host with Claude Code 2.1.283 and a stub server that offered `place_equity_order`: the order
+call never reached the server, the writes outside `logs/` (including one through `logs/..`) were
+refused, and no shell or web fetch tool existed.
+
+**Credential.** `claude_run.py` reads it from the trader profile's `.env`: `anthropic-api` uses
+`ANTHROPIC_FLEET_API_KEY` and falls back to the setup-token when the key is refused or out of
+credit; `anthropic` uses the setup-token. This path has a fallback; the codex path still has none.
+

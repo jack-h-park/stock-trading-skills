@@ -63,10 +63,15 @@ def test_override_wins_without_reading_the_file(tmp_path):
     )
 
 
-def test_a_non_codex_primary_is_refused(tmp_path):
-    """codex exec serves one provider; a profile on another one must stop the run."""
-    text = PROFILE.replace("provider: openai-codex", "provider: anthropic")
-    with pytest.raises(tm.ModelResolutionError, match="openai-codex"):
+@pytest.mark.parametrize("provider", ["openai-codex", "anthropic-api", "anthropic"])
+def test_the_route_names_the_provider_that_picks_the_cli(tmp_path, provider):
+    text = PROFILE.replace("  provider: openai-codex", f"  provider: {provider}")
+    assert tm.resolve_route(write(tmp_path, text), environ={}) == (provider, "gpt-6-sol")
+
+
+def test_a_provider_no_cli_serves_is_refused(tmp_path):
+    text = PROFILE.replace("  provider: openai-codex", "  provider: openrouter")
+    with pytest.raises(tm.ModelResolutionError, match="openrouter"):
         tm.resolve_model(write(tmp_path, text), environ={})
 
 

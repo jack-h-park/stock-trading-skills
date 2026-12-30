@@ -11,13 +11,14 @@ gateway, with nothing on any surface saying so. Reading the profile keeps "no
 silent change" (the profile's config.yaml is versioned in the control plane and
 deployed on purpose) and removes the second copy that could drift.
 
-Only the profile's PRIMARY route is used. The review runs `codex exec`, which
-has one provider and no fallback chain, so the primary must be openai-codex; any
-other provider is an error rather than a guess, because it would mean the CLI
-and the profile disagree about who serves the model.
+Only the profile's PRIMARY route is used, and its provider picks the CLI:
+openai-codex runs `codex exec`, anthropic-api and anthropic run `claude -p`
+(claude_run.py). Any other provider is an error rather than a guess, because no
+CLI here would be asking the same service as the profile.
 
 Usage:
     trader_model.py [--config PATH]      prints the model id, exits 0
+    trader_model.py --provider [...]     prints the provider instead
     TRADER_MODEL=<id> trader_model.py    prints the override instead (step-down)
 
 Runs under system python3 (3.9 on the ops host once), with no PyYAML: it reads
@@ -31,11 +32,11 @@ import sys
 from pathlib import Path
 
 DEFAULT_CONFIG = Path.home() / ".hermes" / "profiles" / "trader" / "config.yaml"
-REQUIRED_PROVIDER = "openai-codex"
+SUPPORTED_PROVIDERS = ("openai-codex", "anthropic-api", "anthropic")
 
 
 class ModelResolutionError(Exception):
-    """The profile does not say, unambiguously, which codex model to run."""
+    """The profile does not say, unambiguously, which model to run on which CLI."""
 
 
 def _unquote(value: str) -> str:
@@ -74,6 +75,12 @@ def resolve_model(config_path: Path, environ: dict[str, str] | None = None) -> s
     override = env.get("TRADER_MODEL", "").strip()
     if override:
         return override
+    return resolve_route(config_path, environ=env)[1]
+
+
+def resolve_route(config_path: Path, environ: dict[str, str] | None = None) -> tuple[str, str]:
+    """(provider, model). TRADER_MODEL replaces the model, never the provider."""
+    env = os.environ if environ is None else environ
     try:
         text = config_path.read_text(encoding="utf-8")
     except OSError as exc:
@@ -82,26 +89,29 @@ def resolve_model(config_path: Path, environ: dict[str, str] | None = None) -> s
         ) from None
     block = read_model_block(text)
     provider = block.get("provider", "")
-    model = block.get("default", "")
+    model = env.get("TRADER_MODEL", "").strip() or block.get("default", "")
     if not model:
         raise ModelResolutionError(f"{config_path} has no model.default")
-    if provider != REQUIRED_PROVIDER:
+    if provider not in SUPPORTED_PROVIDERS:
         raise ModelResolutionError(
-            f"{config_path} model.provider is {provider!r}; the review runs `codex exec`, "
-            f"which serves only {REQUIRED_PROVIDER!r}"
+            f"{config_path} model.provider is {provider!r}; the review can run "
+            f"only {', '.join(SUPPORTED_PROVIDERS)}"
         )
-    return model
+    return provider, model
 
 
 def main(argv: list[str]) -> int:
     path = DEFAULT_CONFIG
+    want_provider = argv[:1] == ["--provider"]
+    if want_provider:
+        argv = argv[1:]
     if len(argv) == 2 and argv[0] == "--config":
         path = Path(argv[1])
     elif argv:
         print("usage: trader_model.py [--config PATH]", file=sys.stderr)
         return 2
     try:
-        print(resolve_model(path))
+        print(resolve_route(path)[0] if want_provider else resolve_model(path))
     except ModelResolutionError as exc:
         print(f"trader_model: {exc}", file=sys.stderr)
         return 1
